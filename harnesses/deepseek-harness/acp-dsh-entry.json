@@ -1,0 +1,16 @@
+{
+  "id": "deepseek-harness",
+  "name": "DeepSeek Harness",
+  "version": "0.2.1",
+  "description": "DSH ACP profile (dsh --profile acp) pinned to the LiteLLM proxy route. dsh and the profile are pre-baked into enterprise-bench/conversational-base at /opt/dsh-home.",
+  "distribution": {
+    "local": {
+      "cmd": "dsh-logged",
+      "args": ["--profile", "acp"],
+      "env": {
+        "DSH_HOME": "/opt/dsh-home",
+        "DSH_TELEMETRY_DISABLED": "1"
+      }
+    }
+  }
+}

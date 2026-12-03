@@ -1,0 +1,15 @@
+--- /Users/stavinfernandes/.local/share/uv/tools/harbor/lib/python3.12/site-packages/harbor/agents/installed/acp_runner.py.orig	2026-11-27 19:33:31
++++ /Users/stavinfernandes/.local/share/uv/tools/harbor/lib/python3.12/site-packages/harbor/agents/installed/acp_runner.py	2026-11-27 19:33:31
+@@ -806,6 +806,12 @@
+                 prompt=[text_block(args.instruction)],
+             )
+             summary["prompt_response"] = _jsonable(prompt_response)
++    except RequestError as exc:
++        # Preserve JSON-RPC code and data; the generic handler below flattens
++        # RequestError to its message and loses the detail needed to diagnose
++        # agent-side failures (e.g. session/new "Internal error").
++        summary["error"] = _request_error_payload(exc)
++        exit_code = 1
+     except Exception as exc:
+         summary["error"] = {"type": type(exc).__name__, "message": str(exc)}
+         exit_code = 1
