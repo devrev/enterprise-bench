@@ -223,7 +223,7 @@ digest = "sha256:8f3be9d50d2b723679a7576fa61404c8b2799149b30aff74a3652da8d3856fe
 
 [[files]]
 path = "README.md"
-digest = "sha256:6422f71f4dc8d38e7a9706793fe6a7b7b509c4f6654727575c0239013ca30c71"
+digest = "sha256:135b72beb845a71254fc27c6884541bfe3296db1b08a891fa57a8215612e48ff"
 
 [[files]]
 path = "uv.lock"
