@@ -145,6 +145,21 @@ def test_matching_public_job_passes(tmp_path: Path) -> None:
     assert result["findings"] == []
 
 
+def test_n_samples_cohort_metadata_passes(tmp_path: Path) -> None:
+    """Harbor 0.28+ job records report samples rather than attempts."""
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    entry = write_entry(tmp_path, "2026-01-01__agent__model.yaml", trial_ids=ids)
+    job_config = dict(JOB_RECORD["config"])
+    job_config["n_samples"] = job_config.pop("n_attempts")
+    job = dict(JOB_RECORD, config=job_config)
+    result = vp.verify_entry(
+        entry.name, entry.read_text(), yaml.safe_load(entry.read_text()),
+        True, config(), fetcherReturning(200, make_job_page(job, trial_ids=ids)),
+    )
+    assert result["status"] == "pass"
+    assert result["findings"] == []
+
+
 def test_glm_accuracy_reconciles_via_pass_counts(tmp_path: Path) -> None:
     """The GLM row (issue #168/#147): entry accuracy 50/210 = 23.81 while the
     job's avg reward is 50/209 (one unscored trial drops out of the Hub mean,
@@ -788,3 +803,55 @@ def test_main_changed_subset_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert vp.main(
         ["--entries-dir", str(tmp_path), "--changed", "2026-01-02__new__row.yaml"]
     ) == 1
+
+
+def test_public_api_envelope_and_judge_alias(tmp_path: Path) -> None:
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    entry = write_entry(tmp_path, "2026-01-01__agent__model.yaml", trial_ids=ids)
+    job = dict(JOB_RECORD)
+    job["config"] = dict(
+        JOB_RECORD["config"],
+        verifier={"env": {"JUDGE_MODEL": "openai/eb-judge-gpt-6-luna"}},
+    )
+    response = json.dumps({"job": job, "trial_ids": ids})
+    result = vp.verify_entry(
+        entry.name, entry.read_text(), yaml.safe_load(entry.read_text()),
+        True, config(), fetcherReturning(200, response),
+    )
+    assert result["status"] == "pass"
+
+
+def test_public_api_complete_trial_listing_rejects_missing_ids(tmp_path: Path) -> None:
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    entry = write_entry(tmp_path, "2026-01-01__agent__model.yaml", trial_ids=ids)
+    response = json.dumps({"job": JOB_RECORD, "trial_ids": ids[:2]})
+    result = vp.verify_entry(
+        entry.name, entry.read_text(), yaml.safe_load(entry.read_text()),
+        True, config(), fetcherReturning(200, response),
+    )
+    assert result["status"] == "fail"
+    assert any(f["check"] == "trial_ownership" for f in result["findings"])
+
+
+def test_public_api_trial_pagination(monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = full_cohort_trial_ids(3)
+    calls: list[str] = []
+
+    def fetch(url: str, timeout: float) -> tuple[int, str]:
+        calls.append(url)
+        if "/overview?" in url:
+            return 200, json.dumps({**JOB_RECORD, "jobs": [{"id": JOB_ID}]})
+        if "cursor=next" in url:
+            return 200, json.dumps({"items": [{"id": ids[2]}], "total": 3})
+        return 200, json.dumps({
+            "items": [{"id": trial_id} for trial_id in ids[:2]],
+            "total": 3,
+            "next_cursor": "next",
+        })
+
+    monkeypatch.setattr(vp, "_fetch_public_api", fetch)
+    status, body = vp.fetch_job_page(f"https://hub.harborframework.com/jobs/{JOB_ID}")
+    assert status == 200
+    assert vp.extract_job_record(body)["id"] == JOB_ID
+    assert vp.embedded_trial_ids(body) == set(ids)
+    assert len(calls) == 3
