@@ -4,16 +4,14 @@
 The offline validator (scripts/validate_leaderboard.py) checks only what is
 expressed in the committed files: the header's job UUID and Hub URL are
 submitter-supplied strings that merely have to match each other. This stage
-closes that gap by fetching each entry's public Hub job page and comparing the
-entry's claims against the job record the Hub itself serves.
+closes that gap by reading each job's public Harbor API record and complete
+trial listing, then comparing the entry's claims with the Hub's evidence.
 
-No credentials are required: every check below reads the public job page only,
-so the stage also runs for fork pull requests (GitHub does not pass secrets to
-pull_request workflows). Sweeping the complete trial list of a job (full
-trial-ownership and per-task cohort checks) needs a read-capable
-HARBOR_API_KEY and is deliberately out of scope here — see issue #168.
+No credentials are required, so the stage also runs for fork pull requests.
+The public API can omit usage totals for jobs metered outside Harbor; those
+metrics remain inconclusive and need human review.
 
-What is verified per entry, from the page's embedded job record:
+What is verified per entry, from the public job record:
 
   1. The job exists and is publicly visible (HTTP 200, visibility == "public").
   2. n_trials equals the job's recorded trial count.
@@ -27,12 +25,9 @@ What is verified per entry, from the page's embedded job record:
      expected cohort configured in leaderboard.yaml (provenance.cohort).
   6. Judge configuration matches the expected judge, when the page exposes it
      (compared by model name; the record may or may not carry a provider).
-  7. The run path references the expected dataset family (the page does not
-     expose the dataset revision, so this check is warn-only), and the claimed
-     trial ids against the page's embedded trial listing. The page embeds
-     only the first page of trials, so an absent id is inconclusive — except
-     for the one hard case: a changed entry claiming the job's full trial
-     count while sharing none of the visible ids fails outright.
+  7. The run path references the expected dataset family (the public record
+     does not expose the dataset revision, so this check is warn-only), and
+     claimed trial ids belong to the job's complete public trial listing.
 
 Every metric comparison requires the job record to actually carry the field
 being compared (n_total_trials, stats.avg_reward, tokens, cost); a record
@@ -64,11 +59,13 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
+from harbor_client.validation import API_VERSION, DEFAULT_BASE_URL
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Provenance checks reuse the header parser of the offline validator so both
@@ -152,16 +149,15 @@ def load_provenance_config(errors: list[str]) -> dict[str, Any]:
     return merged
 
 
-def fetch_job_page(url: str, timeout: float = PAGE_TIMEOUT_SECONDS) -> tuple[int, str]:
-    """Fetch a Hub job page. Returns (status, body); raises on unreachable Hub.
-
-    Transient service responses (429/5xx) are retried once and then returned
-    for the caller to classify as inconclusive; definitive statuses (404, 403,
-    …) are returned immediately.
-    """
+def _fetch_public_api(url: str, timeout: float) -> tuple[int, str]:
+    """Read a public Harbor API endpoint, retrying transient responses once."""
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html"},
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Harbor-API-Version": API_VERSION,
+        },
     )
     last_error: Exception | None = None
     status: int | None = None
@@ -169,20 +165,14 @@ def fetch_job_page(url: str, timeout: float = PAGE_TIMEOUT_SECONDS) -> tuple[int
     for attempt in range(FETCH_ATTEMPTS):
         retry = False
         try:
-            response = urllib.request.urlopen(request, timeout=timeout)
-            with response:
-                status, body = response.status, response.read().decode(
-                    "utf-8", "replace"
-                )
-            if status in RETRYABLE_STATUS and attempt + 1 < FETCH_ATTEMPTS:
-                retry = True
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                status = response.status
+                body = response.read().decode("utf-8", "replace")
+            retry = status in RETRYABLE_STATUS and attempt + 1 < FETCH_ATTEMPTS
         except urllib.error.HTTPError as exc:
-            # The Hub answered: a non-200 status is evidence, not downtime —
-            # except for the transient service codes, which are retried.
             status = exc.code
             body = exc.read().decode("utf-8", "replace") if exc.fp else ""
-            if status in RETRYABLE_STATUS and attempt + 1 < FETCH_ATTEMPTS:
-                retry = True
+            retry = status in RETRYABLE_STATUS and attempt + 1 < FETCH_ATTEMPTS
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
             retry = attempt + 1 < FETCH_ATTEMPTS
@@ -194,11 +184,87 @@ def fetch_job_page(url: str, timeout: float = PAGE_TIMEOUT_SECONDS) -> tuple[int
     raise FetchNetworkError(str(last_error))
 
 
+def fetch_job_page(url: str, timeout: float = PAGE_TIMEOUT_SECONDS) -> tuple[int, str]:
+    """Fetch public job evidence using the API; keep the page-shaped interface."""
+    job_id = url.rstrip("/").rsplit("/", 1)[-1]
+    query = urllib.parse.urlencode({"job_ids": json.dumps([job_id])})
+    status, body = _fetch_public_api(
+        f"{DEFAULT_BASE_URL}/v1/jobs/overview?{query}", timeout
+    )
+    if status != 200:
+        return status, body
+    try:
+        overview = json.loads(body)
+        jobs = overview["jobs"]
+        if not isinstance(jobs, list) or len(jobs) != 1:
+            return 200, body  # Unrecognized response: caller reports inconclusive.
+        job = {**overview, "id": jobs[0]["id"]}
+    except (ValueError, TypeError, KeyError, IndexError):
+        return 200, body
+
+    trial_ids: list[str] = []
+    total: int | None = None
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(1000):
+        params = {"job_id": job_id, "page_size": 100}
+        if cursor:
+            params["cursor"] = cursor
+        query = urllib.parse.urlencode(params)
+        trial_status, trial_body = _fetch_public_api(
+            f"{DEFAULT_BASE_URL}/v1/trials?{query}", timeout
+        )
+        if trial_status != 200:
+            raise FetchNetworkError(
+                f"trial listing returned HTTP {trial_status}"
+            )
+        try:
+            page = json.loads(trial_body)
+            items = page["items"]
+            page_total = page["total"]
+            next_cursor = page.get("next_cursor")
+            if (
+                not isinstance(items, list)
+                or not isinstance(page_total, int)
+                or page_total < 0
+                or not all(
+                    isinstance(item, dict) and isinstance(item.get("id"), str)
+                    for item in items
+                )
+                or (next_cursor is not None and not isinstance(next_cursor, str))
+            ):
+                raise ValueError("malformed trial listing")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise FetchNetworkError("trial listing format changed") from exc
+        if total is not None and total != page_total:
+            raise FetchNetworkError("trial listing total changed during pagination")
+        total = page_total
+        trial_ids.extend(item["id"] for item in items)
+        if not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            raise FetchNetworkError("trial listing cursor repeated")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    else:
+        raise FetchNetworkError("trial listing exceeded 1000 pages")
+    if len(trial_ids) != total or len(set(trial_ids)) != len(trial_ids):
+        raise FetchNetworkError("trial listing was incomplete or duplicated")
+    return 200, json.dumps({"job": job, "trial_ids": trial_ids})
+
+
 _JOB_RECORD_RE = re.compile(r'"job"\s*:\s*')
 
 
 def extract_job_record(html: str) -> dict[str, Any] | None:
-    """Pull the job record out of the page's flight data, tolerantly."""
+    """Read the API envelope or legacy page flight data, tolerantly."""
+    try:
+        envelope = json.loads(html)
+        job = envelope.get("job") if isinstance(envelope, dict) else None
+        if isinstance(job, dict) and job.get("id"):
+            return job
+    except (ValueError, TypeError):
+        pass
     try:
         text = "".join(
             json.loads(chunk)
@@ -217,7 +283,14 @@ def extract_job_record(html: str) -> dict[str, Any] | None:
 
 
 def embedded_trial_ids(html: str) -> set[str]:
-    """Trial ids embedded in the page's (first-page) trial listing, if any."""
+    """Trial ids from the API response or legacy embedded page listing."""
+    try:
+        envelope = json.loads(html)
+        trial_ids = envelope.get("trial_ids") if isinstance(envelope, dict) else None
+        if isinstance(trial_ids, list):
+            return {trial_id for trial_id in trial_ids if isinstance(trial_id, str)}
+    except (ValueError, TypeError):
+        pass
     try:
         text = "".join(
             json.loads(chunk)
@@ -590,7 +663,7 @@ def verify_entry(
                 f"{expected_cohort.get('attempts')} attempts)",
             }
         )
-    n_attempts = _as_number(job_config.get("n_attempts"))
+    n_attempts = _as_number(job_config.get("n_samples", job_config.get("n_attempts")))
     expected_attempts = _as_number(expected_cohort.get("attempts"))
     if n_attempts is None:
         findings.append(
@@ -614,7 +687,11 @@ def verify_entry(
     # 6. Judge configuration. The record may carry a bare model name or a
     # provider-qualified one; compare the model name either way.
     def judge_name(judge: Any) -> str | None:
-        return judge.rsplit("/", 1)[-1] if isinstance(judge, str) else None
+        if not isinstance(judge, str):
+            return None
+        name = judge.rsplit("/", 1)[-1]
+        # This benchmark's relay names GPT-6 Luna eb-judge-gpt-6-luna.
+        return name.removeprefix("eb-judge-")
 
     expected_judge = config["expected"].get("judge")
     verifier_env = _mapping(_mapping(job_config.get("verifier")).get("env"))
@@ -674,12 +751,17 @@ def verify_entry(
             }
         )
 
-    # 7b. Trial membership. The page embeds only the first page of the job's
+    # 7b. Trial membership. Legacy page mocks embed only the first page of the job's
     # trials, so absence alone is inconclusive. The one hard case: a changed
     # entry that claims the job's full trial count yet shares NONE of the
     # visible ids cannot be describing this job's trials — that is the
     # copy-real-metrics-plus-arbitrary-uuids bypass, and it fails.
     embedded = embedded_trial_ids(html)
+    try:
+        api_response = json.loads(html)
+        complete_listing = isinstance(api_response.get("trial_ids"), list)
+    except (ValueError, TypeError, AttributeError):
+        complete_listing = False
     # UUID comparisons are case-insensitive, matching the offline validator,
     # which accepts uppercase ids in entry files.
     embedded_lower = {trial_id.lower() for trial_id in embedded}
@@ -693,7 +775,10 @@ def verify_entry(
         confirmed = sum(
             1 for trial_id in claimed_ids if trial_id.lower() in embedded_lower
         )
-        if confirmed == 0 and n_total is not None and len(claimed_ids) == int(n_total):
+        if confirmed == 0 and (
+            complete_listing
+            or (n_total is not None and len(claimed_ids) == int(n_total))
+        ):
             findings.append(
                 {
                     "level": "error" if changed else "warn",
@@ -706,11 +791,12 @@ def verify_entry(
         elif confirmed < len(claimed_ids):
             findings.append(
                 {
-                    "level": "inconclusive",
+                    "level": ("error" if changed else "warn")
+                    if complete_listing else "inconclusive",
                     "check": "trial_ownership",
-                    "message": f"{confirmed} of {len(claimed_ids)} trial ids are "
-                    "visible in the page's embedded trial listing (first page "
-                    "only); full ownership needs an authenticated read",
+                    "message": f"{confirmed} of {len(claimed_ids)} trial ids appear "
+                    + ("in the public job trial listing" if complete_listing
+                       else "in the page's first trial listing page"),
                 }
             )
         # else: every claimed id is visible on the embedded listing — ownership

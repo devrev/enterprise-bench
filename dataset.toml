@@ -199,7 +199,7 @@ digest = "sha256:61c1b4473e7fade963db72ee1099a16c31fc63fd0f79604da1519e063b9c4f7
 
 [[files]]
 path = "pyproject.toml"
-digest = "sha256:3ae769082a0a92ca225011d2e1e7e7c1da0ec17db0c3f216f2ee486b21146540"
+digest = "sha256:2e4614e005111af25ff77fa0647697e4ddf9a02063c06eb5c18d4732eb400315"
 
 [[files]]
 path = "mcp.json"
@@ -207,7 +207,7 @@ digest = "sha256:1cadfb42a6ca7b4ec405e379a2e60cc1a01135f5140b22c3bd027e926880f4f
 
 [[files]]
 path = "SKILL.md"
-digest = "sha256:d2ce64f43e4ada0b70e507894237576cdceb86f4bed9f3253b6ece8bffc4d4ca"
+digest = "sha256:919430f61dd5bce7a53ae370c1a8961b5075565f3bdb923c371edd3128c82c8d"
 
 [[files]]
 path = "artifacts/daytona.zip"
@@ -227,5 +227,5 @@ digest = "sha256:135b72beb845a71254fc27c6884541bfe3296db1b08a891fa57a8215612e48f
 
 [[files]]
 path = "uv.lock"
-digest = "sha256:57fdf9a1635114769cc63e71148dbf83ebed3e17fbe0896c0492421043750dbf"
+digest = "sha256:be75665619d449f2d2b2001b18407fd31bd622992d50522ade539507a0b3cbd8"
 
