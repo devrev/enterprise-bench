@@ -1,0 +1,6 @@
+# macOS AppleDouble metadata files break BuildKit's context sender on
+# non-native volumes ("failed to xattr ... operation not permitted").
+._*
+**/._*
+.DS_Store
+**/.DS_Store
